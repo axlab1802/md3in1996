@@ -1,0 +1,264 @@
+import path from 'path';
+import { defineConfig, loadEnv } from 'vite';
+import react from '@vitejs/plugin-react';
+import express from 'express';
+import { promises as fs } from 'fs';
+import { GoogleGenerativeAI } from '@google/generative-ai';
+
+// APIハンドラーをインポート
+async function createApiServer() {
+  const app = express();
+  app.use(express.json());
+
+  const DATA_FILE = path.join(process.cwd(), 'data', 'bbs-posts.json');
+
+  // データ初期化
+  async function initDataFile() {
+    const dataDir = path.join(process.cwd(), 'data');
+    try {
+      await fs.access(dataDir);
+    } catch {
+      await fs.mkdir(dataDir, { recursive: true });
+    }
+    try {
+      await fs.access(DATA_FILE);
+    } catch {
+      await fs.writeFile(DATA_FILE, JSON.stringify({ posts: [] }, null, 2));
+    }
+  }
+
+  // 投稿一覧取得
+  app.get('/api/posts', async (_req, res) => {
+    try {
+      await initDataFile();
+      const data = await fs.readFile(DATA_FILE, 'utf-8');
+      const { posts } = JSON.parse(data);
+      res.json({ posts: posts.sort((a: any, b: any) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()) });
+    } catch (error) {
+      res.json({ posts: [] });
+    }
+  });
+
+  // 新規投稿
+  app.post('/api/posts', async (req, res) => {
+    try {
+      await initDataFile();
+      const { name, content } = req.body;
+      if (!name || !content) {
+        return res.status(400).json({ error: 'Name and content are required' });
+      }
+      const data = await fs.readFile(DATA_FILE, 'utf-8');
+      const { posts } = JSON.parse(data);
+      const newPost = {
+        id: Date.now().toString() + Math.random().toString(36).slice(2, 9),
+        name: name.slice(0, 50),
+        content: content.slice(0, 1000),
+        timestamp: new Date().toISOString(),
+        isAi: false,
+        replies: [],
+      };
+      posts.push(newPost);
+      await fs.writeFile(DATA_FILE, JSON.stringify({ posts }, null, 2));
+      res.status(201).json({ post: newPost });
+    } catch (error) {
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  });
+
+  // 返信作成
+  app.post('/api/posts/:id/replies', async (req, res) => {
+    try {
+      const data = await fs.readFile(DATA_FILE, 'utf-8');
+      const { posts } = JSON.parse(data);
+      const postIndex = posts.findIndex((p: any) => p.id === req.params.id);
+      if (postIndex === -1) {
+        return res.status(404).json({ error: 'Post not found' });
+      }
+      const { name, content } = req.body;
+      if (!name || !content) {
+        return res.status(400).json({ error: 'Name and content are required' });
+      }
+      const newReply = {
+        id: Date.now().toString() + Math.random().toString(36).slice(2, 9),
+        name: name.slice(0, 50),
+        content: content.slice(0, 500),
+        timestamp: new Date().toISOString(),
+        isAi: false,
+      };
+      if (!posts[postIndex].replies) {
+        posts[postIndex].replies = [];
+      }
+      posts[postIndex].replies.push(newReply);
+      await fs.writeFile(DATA_FILE, JSON.stringify({ posts }, null, 2));
+      res.status(201).json({ reply: newReply });
+    } catch (error) {
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  });
+
+  // AI自動投稿（Gemini API対応）
+  app.post('/api/ai/post', async (req, res) => {
+    try {
+      await initDataFile();
+      const { replyToPostId } = req.body;
+      const data = await fs.readFile(DATA_FILE, 'utf-8');
+      const { posts } = JSON.parse(data);
+
+      // キャラクターをランダムに選択（40%の確率でSEGA社員）
+      const isStaff = Math.random() < 0.4;
+      const character: 'sega_staff' | 'game_fan' = isStaff ? 'sega_staff' : 'game_fan';
+
+      // テンプレートベースのフォールバック
+      const AI_CHARACTERS = {
+        sega_staff: {
+          names: ['SEGAadmin', 'MD3_Developer', 'Sega_Tech', 'Yamaha_Engineer'],
+          templates: [
+            'MEGA DRIVE 3の{feature}についてですが、開発当時はかなり苦労しましたね...。技術的な詳細は近日公開予定です！',
+            'みなさんからの熱意ある応援、開発チーム一同感激しています！{topic}については、今後のアップデートで対応を検討しています。',
+            '公式アナウンス：{topic}のリリース日程が決定しました。詳細はプレスリリースをご確認ください。',
+            '技術者視点から言わせてもらうと、{feature}の実装は当時としては画期的でした。',
+            'MEGA DRIVE 3の成功は、ファンの皆様のおかげです。これからも応援よろしくお願いします！',
+          ],
+        },
+        game_fan: {
+          names: ['MDファン', 'ゲーマー76', 'レトロゲーム愛好家', 'SEGA派', '16bit好き'],
+          templates: [
+            'MEGA DRIVE 3最強！！！{topic}が待ち遠しい！',
+            'MD3のグラフィック、革命的すぎない？特に{feature}の部分！',
+            '今回のハードウェア開発、かなり野心感じるよね。{topic}に期待！',
+            '他機種との比較スレを見たけど、やっぱりMD3の{feature}が一番優秀そう',
+            '1996年にこれを出すとはSEGA恐るべし...。{topic}の発売日カレンダーにマーキングしとくわ！',
+            'MD3の{feature}、実は裏技でパワーアップできるらしいよ。誰か試した？',
+          ],
+        },
+      };
+
+      const TOPICS = ['ローンチタイトル', 'Tower拡張システム', 'VGE-Booster', 'サウンドチップ', 'ネットワーク機能', '価格', 'デザイン'];
+      const FEATURES = ['PowerPCプロセッサ', 'ポリゴン描画能力', 'サウンド', 'コントローラー', '拡張スロット', 'OS'];
+
+      // Gemini APIキーの取得（環境変数またはprocess.env）
+      const apiKey = process.env.GEMINI_API_KEY || process.env.API_KEY || '';
+
+      let name: string;
+      let content: string;
+
+      // Gemini APIキーがある場合は使用
+      if (apiKey) {
+        try {
+          const charConfig = AI_CHARACTERS[character];
+          name = charConfig.names[Math.floor(Math.random() * charConfig.names.length)];
+
+          const genAI = new GoogleGenerativeAI(apiKey);
+          const model = genAI.getGenerativeModel({ model: 'gemini-2.0-flash-exp' });
+
+          const systemPrompt = character === 'sega_staff'
+            ? `あなたは1996年のSEGA社員またはMD3開発者です。MEGA DRIVE 3のBBSに投稿してください。ポジティブで熱意があり、技術的な知識を持つスタンスで1-3文程度の简潔な投稿をしてください。`
+            : `あなたは1996年のゲームファンです。MEGA DRIVE 3の発売を楽しみにしています。若者言葉を適度に使い、SEGAへの熱狂的なファンとして1-2文程度で投稿してください。`;
+
+          let prompt = systemPrompt + '\n\n';
+          if (replyToPostId) {
+            const replyContent = posts.find((p: any) => p.id === replyToPostId)?.content;
+            prompt += `以下の投稿に返信してください：\n"${replyContent}"`;
+          } else {
+            prompt += '新しいスレッドを立ててください。';
+          }
+
+          const result = await model.generateContent(prompt);
+          content = result.response.text().trim();
+        } catch (error) {
+          console.error('Gemini API error, falling back to template:', error);
+          // フォールバック: テンプレート使用
+          const charConfig = AI_CHARACTERS[character];
+          name = charConfig.names[Math.floor(Math.random() * charConfig.names.length)];
+          const template = charConfig.templates[Math.floor(Math.random() * charConfig.templates.length)];
+          const topic = TOPICS[Math.floor(Math.random() * TOPICS.length)];
+          const feature = FEATURES[Math.floor(Math.random() * FEATURES.length)];
+          content = template.replace('{topic}', topic).replace('{feature}', feature);
+        }
+      } else {
+        // APIキーがない場合はテンプレート使用
+        const charConfig = AI_CHARACTERS[character];
+        name = charConfig.names[Math.floor(Math.random() * charConfig.names.length)];
+        const template = charConfig.templates[Math.floor(Math.random() * charConfig.templates.length)];
+        const topic = TOPICS[Math.floor(Math.random() * TOPICS.length)];
+        const feature = FEATURES[Math.floor(Math.random() * FEATURES.length)];
+        content = template.replace('{topic}', topic).replace('{feature}', feature);
+      }
+
+      if (replyToPostId) {
+        const postIndex = posts.findIndex((p: any) => p.id === replyToPostId);
+        if (postIndex === -1) {
+          return res.status(404).json({ error: 'Post not found' });
+        }
+        const newReply = {
+          id: Date.now().toString() + Math.random().toString(36).slice(2, 9),
+          name,
+          content,
+          timestamp: new Date().toISOString(),
+          isAi: true,
+          aiCharacter: character,
+        };
+        if (!posts[postIndex].replies) {
+          posts[postIndex].replies = [];
+        }
+        posts[postIndex].replies.push(newReply);
+        await fs.writeFile(DATA_FILE, JSON.stringify({ posts }, null, 2));
+        res.status(201).json({ reply: newReply });
+      } else {
+        const newPost = {
+          id: Date.now().toString() + Math.random().toString(36).slice(2, 9),
+          name,
+          content,
+          timestamp: new Date().toISOString(),
+          isAi: true,
+          aiCharacter: character,
+          replies: [],
+        };
+        posts.push(newPost);
+        await fs.writeFile(DATA_FILE, JSON.stringify({ posts }, null, 2));
+        res.status(201).json({ post: newPost });
+      }
+    } catch (error) {
+      console.error('Error in AI post:', error);
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  });
+
+  return app;
+}
+
+export default defineConfig(async ({ mode }) => {
+    const env = loadEnv(mode, '.', '');
+    const apiServer = await createApiServer();
+
+    return {
+      server: {
+        port: 6800,
+        host: '0.0.0.0',
+      },
+      plugins: [
+        react(),
+        {
+          name: 'api-server',
+          configureServer(server) {
+            server.middlewares.use((req, res, next) => {
+              if (req.url?.startsWith('/api')) {
+                apiServer(req as any, res as any, next);
+              } else {
+                next();
+              }
+            });
+          },
+        },
+      ],
+      define: {
+        'process.env.API_KEY': JSON.stringify(env.GEMINI_API_KEY),
+        'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY)
+      },
+      resolve: {
+        alias: {
+          '@': path.resolve(__dirname, '.'),
+        }
+      }
+    };
+});
